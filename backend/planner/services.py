@@ -28,6 +28,7 @@ def get(url, **params):
             if r.status_code == 429 or r.status_code >= 500:
                 if attempt < 3:
                     retry_after = r.headers.get("Retry-After")
+
                     try:
                         wait = float(retry_after)
                     except (TypeError, ValueError):
@@ -36,15 +37,27 @@ def get(url, **params):
                     time.sleep(min(wait, 30))
                     continue
 
+            if r.status_code == 429:
+                print(
+                    "API RATE LIMIT DETAILS:",
+                    r.text[:1000],
+                    "Retry-After:",
+                    r.headers.get("Retry-After"),
+                    flush=True
+                )
+
             r.raise_for_status()
             return r.json()
 
         except requests.RequestException:
             if attempt == 3:
                 raise
+
             time.sleep(2 ** (attempt + 1))
 
-    raise requests.RequestException("External service request failed.")
+    raise requests.RequestException(
+        "External service request failed."
+    )
 
 
 def geocode(q):
