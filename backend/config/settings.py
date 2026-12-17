@@ -1,10 +1,12 @@
 import os
 from pathlib import Path
 BASE_DIR = Path(__file__).resolve().parent.parent
-DEBUG = os.getenv("DEBUG") == "1"
+DEBUG = os.getenv("DEBUG", "False").lower() == "true"
 INSTALLED_APPS = ["planner.apps.PlannerConfig"]
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-only")
-ALLOWED_HOSTS = ["*"]
+SECRET_KEY = os.getenv("SECRET_KEY", "")
+ALLOWED_HOSTS = os.getenv(
+    "ALLOWED_HOSTS", "127.0.0.1,localhost"
+).split(",")
 ROOT_URLCONF = "config.urls"
 MIDDLEWARE = ["whitenoise.middleware.WhiteNoiseMiddleware"]
 DIST = BASE_DIR.parent / "frontend" / "dist"
