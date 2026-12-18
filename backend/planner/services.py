@@ -1,4 +1,4 @@
-
+ 
 import os
 import math
 import time
@@ -23,6 +23,8 @@ WEATHER_URL = (
     "https://weather.visualcrossing.com/"
     "VisualCrossingWebServices/rest/services/timelinemulti"
 )
+
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
 WEATHER_BATCH_SIZE = 10
 WEATHER_CACHE_SECONDS = 3 * 60 * 60
@@ -256,7 +258,7 @@ def cell(p):
 
 
 # --------------------------------------------------
-# PARSE WEATHER RESPONSE
+# PARSE VISUAL CROSSING RESPONSE
 # --------------------------------------------------
 
 def parse_location_weather(location):
@@ -305,10 +307,121 @@ def parse_location_weather(location):
 
     if not series:
         raise ValueError(
-            "Weather service returned no usable hourly forecast."
+            "Visual Crossing returned no usable hourly forecast."
         )
 
     return series
+
+
+# --------------------------------------------------
+# OPEN-METEO BACKUP WEATHER SERVICE
+# --------------------------------------------------
+
+def fetch_open_meteo_batch(part, start_date, end_date):
+    """
+    Fetch weather from Open-Meteo.
+
+    Output format matches Visual Crossing:
+    (wind mph, rain inches, extra rain, snow inches)
+    """
+
+    params = {
+        "latitude": ",".join(str(p[0]) for p in part),
+        "longitude": ",".join(str(p[1]) for p in part),
+        "hourly": "wind_speed_10m,rain,snowfall",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "timezone": "GMT",
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat()
+    }
+
+    for attempt in range(3):
+        try:
+            response = requests.get(
+                OPEN_METEO_URL,
+                params=params,
+                headers=UA,
+                timeout=90
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+
+            if isinstance(result, dict):
+                result = [result]
+
+            if len(result) != len(part):
+                raise ValueError(
+                    "Open-Meteo returned incomplete location data."
+                )
+
+            output = []
+
+            for location in result:
+                hourly = location.get("hourly", {})
+
+                times = hourly.get("time", [])
+                winds = hourly.get("wind_speed_10m", [])
+                rains = hourly.get("rain", [])
+                snows = hourly.get("snowfall", [])
+
+                if not (
+                    len(times) == len(winds)
+                    == len(rains) == len(snows)
+                ):
+                    raise ValueError(
+                        "Open-Meteo returned incomplete hourly data."
+                    )
+
+                series = {}
+
+                for t, wind, rain, snow in zip(
+                    times, winds, rains, snows
+                ):
+                    if None in (wind, rain, snow):
+                        continue
+
+                    ts = int(
+                        datetime.fromisoformat(t)
+                        .replace(tzinfo=timezone.utc)
+                        .timestamp()
+                    )
+
+                    # Open-Meteo snowfall is in centimetres.
+                    # Convert to inches to match Visual Crossing.
+                    snow_inches = float(snow) / 2.54
+
+                    series[ts] = (
+                        float(wind),
+                        float(rain),
+                        0.0,
+                        snow_inches
+                    )
+
+                if not series:
+                    raise ValueError(
+                        "Open-Meteo returned no usable hourly forecast."
+                    )
+
+                output.append(series)
+
+            logger.info(
+                "Successfully fetched backup weather for %s locations.",
+                len(part)
+            )
+
+            return output
+
+        except requests.RequestException:
+            if attempt == 2:
+                logger.exception(
+                    "Open-Meteo backup weather request failed."
+                )
+                raise
+
+            time.sleep(2 ** (attempt + 1))
 
 
 # --------------------------------------------------
@@ -316,12 +429,24 @@ def parse_location_weather(location):
 # --------------------------------------------------
 
 def fetch_weather_batch(part, start_date, end_date):
+    """
+    Try Visual Crossing first.
+    Automatically use Open-Meteo when its quota is exhausted.
+    """
+
     api_key = os.getenv("VISUAL_CROSSING_API_KEY")
 
+    # If API key is missing, use backup provider.
     if not api_key:
-        raise ValueError(
-            "Visual Crossing API key is missing. "
-            "Check the Render environment variables."
+        logger.warning(
+            "Visual Crossing API key missing. "
+            "Using Open-Meteo backup."
+        )
+
+        return fetch_open_meteo_batch(
+            part,
+            start_date,
+            end_date
         )
 
     locations = "|".join(
@@ -351,10 +476,43 @@ def fetch_weather_batch(part, start_date, end_date):
                 timeout=90
             )
 
+            # Quota or rate limit reached.
             if response.status_code == 429:
-                raise requests.HTTPError(
-                    "Visual Crossing API quota or rate limit reached."
+                logger.warning(
+                    "Visual Crossing quota/rate limit reached. "
+                    "Switching to Open-Meteo."
                 )
+
+                return fetch_open_meteo_batch(
+                    part,
+                    start_date,
+                    end_date
+                )
+
+            # Some API errors can report quota messages with
+            # a different HTTP status.
+            if response.status_code in (400, 402, 403):
+                body = response.text.lower()
+
+                if any(
+                    word in body
+                    for word in (
+                        "quota",
+                        "rate limit",
+                        "request limit",
+                        "daily limit"
+                    )
+                ):
+                    logger.warning(
+                        "Visual Crossing quota restriction detected. "
+                        "Switching to Open-Meteo."
+                    )
+
+                    return fetch_open_meteo_batch(
+                        part,
+                        start_date,
+                        end_date
+                    )
 
             response.raise_for_status()
 
@@ -363,21 +521,19 @@ def fetch_weather_batch(part, start_date, end_date):
 
             except requests.exceptions.JSONDecodeError as exc:
                 logger.error(
-                    "Visual Crossing returned non-JSON data. "
-                    "Status: %s, Content-Type: %s, Body: %r",
+                    "Visual Crossing returned invalid JSON. "
+                    "Status: %s, Body: %r",
                     response.status_code,
-                    response.headers.get("Content-Type"),
                     response.text[:1000]
                 )
 
                 raise ValueError(
-                    "Visual Crossing returned an invalid response. "
-                    "Check Render logs."
+                    "Visual Crossing returned invalid data."
                 ) from exc
 
             if not isinstance(result, dict):
                 raise ValueError(
-                    "Visual Crossing returned an unexpected response format."
+                    "Visual Crossing returned unexpected data."
                 )
 
             locations_data = result.get("locations", [])
@@ -389,7 +545,7 @@ def fetch_weather_batch(part, start_date, end_date):
 
             if len(locations_data) != len(part):
                 raise ValueError(
-                    "Weather service returned incomplete location data."
+                    "Visual Crossing returned incomplete location data."
                 )
 
             return [
@@ -399,6 +555,9 @@ def fetch_weather_batch(part, start_date, end_date):
 
         except requests.RequestException:
             if attempt == 2:
+                logger.exception(
+                    "Visual Crossing weather request failed."
+                )
                 raise
 
             time.sleep(2 ** (attempt + 1))
@@ -416,7 +575,7 @@ def forecast(cells, days):
 
     if not 1 <= days <= 15:
         raise ValueError(
-            "Visual Crossing supports up to 15 forecast days. "
+            "Weather forecast supports up to 15 days. "
             "Choose an earlier departure."
         )
 
