@@ -53,24 +53,69 @@ class CheckpointTests(TestCase):
         self.assertAlmostEqual(total, 10.2, places=1)
 
 
+
 class ApiTest(TestCase):
     def test_plan_with_mocked_services(self):
         def fake(url, **p):
             if "nominatim" in url:
                 return [{"lon": "-97", "lat": "32" if p["q"] == "a" else "34"}]
+
             if "osrm" in url:
-                return {"routes": [{"distance": d, "geometry": {"coordinates": [[-97, 32], [x, 34]]},
-                        "legs": [{"annotation": {"distance": [d], "duration": [d / 25]}}]}
-                        for d, x in ((220000, -97), (240000, -96.5), (260000, -96))]}
+                return {
+                    "routes": [
+                        {
+                            "distance": d,
+                            "geometry": {
+                                "coordinates": [[-97, 32], [x, 34]]
+                            },
+                            "legs": [{
+                                "annotation": {
+                                    "distance": [d],
+                                    "duration": [d / 25]
+                                }
+                            }]
+                        }
+                        for d, x in (
+                            (220000, -97),
+                            (240000, -96.5),
+                            (260000, -96)
+                        )
+                    ]
+                }
+
+        def fake_forecast(cells, days):
             start = int(time.time() // 3600) * 3600 - 86400
-            h = {"time": [start + i * 3600 for i in range(400)]}
-            for k in ("wind_speed_10m", "rain", "showers", "snowfall"):
-                h[k] = [0] * 400
-            return [{"hourly": h} for _ in p["latitude"].split(",")]
-        body = {"origin": "a", "destination": "b", "weight": 35000, "interval": 25,
-                "departure": datetime.now(timezone.utc).isoformat()}
-        with mock.patch.object(services, "get", fake):
-            r = Client().post("/api/plan", json.dumps(body), content_type="application/json")
+            return {
+                c: {
+                    start + i * 3600: (0.0, 0.0, 0.0, 0.0)
+                    for i in range(400)
+                }
+                for c in cells
+            }
+
+        body = {
+            "origin": "a",
+            "destination": "b",
+            "weight": 35000,
+            "interval": 25,
+            "departure": datetime.now(timezone.utc).isoformat()
+        }
+
+        with (
+            mock.patch.object(services, "get", fake),
+            mock.patch.object(services, "forecast", fake_forecast)
+        ):
+            r = Client().post(
+                "/api/plan",
+                json.dumps(body),
+                content_type="application/json"
+            )
+
         self.assertEqual(r.status_code, 200, r.content)
+
         d = r.json()
-        self.assertEqual((len(d["routes"]), d["best"], len(d["heat"][0]["levels"])), (3, 0, 49))
+
+        self.assertEqual(
+            (len(d["routes"]), d["best"], len(d["heat"][0]["levels"])),
+            (3, 0, 49)
+        )

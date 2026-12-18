@@ -1,63 +1,51 @@
 
+import os
 import math
 import time
+import logging
 import requests
 
+from datetime import datetime, timedelta, timezone
 from bisect import bisect_left
 from itertools import accumulate
+from django.core.cache import cache
 
+
+logger = logging.getLogger(__name__)
 
 UA = {"User-Agent": "truck-weather-routing-assessment"}
+
 OSRM = "https://router.project-osrm.org/route/v1/driving/"
+
 TRUCK_FACTOR = 1.15
 
-WEATHER_URL = "https://api.open-meteo.com/v1/forecast"
+WEATHER_URL = (
+    "https://weather.visualcrossing.com/"
+    "VisualCrossingWebServices/rest/services/timelinemulti"
+)
+
 WEATHER_BATCH_SIZE = 10
+WEATHER_CACHE_SECONDS = 3 * 60 * 60
 
 
 def get(url, **params):
-    for attempt in range(4):
+    for attempt in range(3):
         try:
-            r = requests.get(
+            response = requests.get(
                 url,
                 params=params,
                 headers=UA,
                 timeout=45
             )
 
-            if r.status_code == 429 or r.status_code >= 500:
-                if attempt < 3:
-                    retry_after = r.headers.get("Retry-After")
-
-                    try:
-                        wait = float(retry_after)
-                    except (TypeError, ValueError):
-                        wait = 2 ** (attempt + 1)
-
-                    time.sleep(min(wait, 30))
-                    continue
-
-            if r.status_code == 429:
-                print(
-                    "API RATE LIMIT DETAILS:",
-                    r.text[:1000],
-                    "Retry-After:",
-                    r.headers.get("Retry-After"),
-                    flush=True
-                )
-
-            r.raise_for_status()
-            return r.json()
+            response.raise_for_status()
+            return response.json()
 
         except requests.RequestException:
-            if attempt == 3:
+            if attempt == 2:
                 raise
 
             time.sleep(2 ** (attempt + 1))
-
-    raise requests.RequestException(
-        "External service request failed."
-    )
 
 
 def geocode(q):
@@ -143,7 +131,9 @@ def three_routes(a, b):
 
             if (
                 r["distance"] <= max_detour * baseline
-                and not any(similar(r, existing) for existing in routes)
+                and not any(
+                    similar(r, existing) for existing in routes
+                )
             ):
                 routes.append(r)
 
@@ -217,62 +207,192 @@ def cell(p):
     )
 
 
-def forecast(cells, days):
-    cells = sorted(set(cells))
-    data = {}
+def parse_location_weather(location):
+    series = {}
 
-    for i in range(0, len(cells), WEATHER_BATCH_SIZE):
-        part = cells[i:i + WEATHER_BATCH_SIZE]
+    for day in location.get("days", []):
+        for hour in day.get("hours", []):
+            ts = hour.get("datetimeEpoch")
 
-        res = get(
-            WEATHER_URL,
-            latitude=",".join(str(c[0]) for c in part),
-            longitude=",".join(str(c[1]) for c in part),
-            hourly="wind_speed_10m,rain,showers,snowfall",
-            wind_speed_unit="mph",
-            precipitation_unit="inch",
-            timeformat="unixtime",
-            timezone="UTC",
-            forecast_days=days
-        )
+            if ts is None:
+                continue
 
-        # Open-Meteo returns a list for multiple locations
-        # and a dictionary for a single location.
-        results = res if isinstance(res, list) else [res]
+            wind = hour.get("windspeed")
+            precip = hour.get("precip")
+            snow = hour.get("snow")
 
-        if len(results) != len(part):
-            raise ValueError(
-                "Weather service returned incomplete location data."
+            if wind is None or precip is None or snow is None:
+                continue
+
+            types = hour.get("preciptype") or []
+
+            if isinstance(types, str):
+                types = [item.strip() for item in types.split(",")]
+
+            if types:
+                rain = (
+                    precip
+                    if any(
+                        item.lower() in ("rain", "showers")
+                        for item in types
+                    )
+                    else 0
+                )
+            else:
+                rain = precip if snow == 0 else 0
+
+            series[int(ts)] = (
+                float(wind),
+                float(rain),
+                0.0,
+                float(snow)
             )
 
-        for c, r in zip(part, results):
-            h = r["hourly"]
+    if not series:
+        raise ValueError(
+            "Weather service returned no usable hourly forecast."
+        )
 
-            data[c] = {
-                t: (
-                    h["wind_speed_10m"][k],
-                    h["rain"][k],
-                    h["showers"][k],
-                    h["snowfall"][k]
+    return series
+
+
+def fetch_weather_batch(part, start_date, end_date):
+    api_key = os.getenv("VISUAL_CROSSING_API_KEY")
+
+    if not api_key:
+        raise ValueError(
+            "Visual Crossing API key is missing. "
+            "Check the Render environment variables."
+        )
+
+    locations = "|".join(
+        f"{lat},{lon}" for lat, lon in part
+    )
+
+    payload = {
+        "key": api_key,
+        "locations": locations,
+        "datestart": start_date.isoformat(),
+        "dateend": end_date.isoformat(),
+        "include": "hours",
+        "elements": (
+            "datetimeEpoch,windspeed,precip,snow,preciptype"
+        ),
+        "unitGroup": "us",
+        "timezone": "Z",
+        "contentType": "json"
+    }
+
+    for attempt in range(3):
+        try:
+            response = requests.post(
+                WEATHER_URL,
+                data=payload,
+                headers=UA,
+                timeout=90
+            )
+
+            if response.status_code == 429:
+                raise requests.HTTPError(
+                    "Visual Crossing API quota or rate limit reached."
                 )
-                for k, t in enumerate(h["time"])
-            }
 
-        # Avoid sending all batches immediately.
-        if i + WEATHER_BATCH_SIZE < len(cells):
-            time.sleep(1)
+            response.raise_for_status()
+
+            result = response.json()
+            locations_data = result.get("locations", [])
+
+            if isinstance(locations_data, dict):
+                locations_data = list(locations_data.values())
+
+            if len(locations_data) != len(part):
+                raise ValueError(
+                    "Weather service returned incomplete location data."
+                )
+
+            return [
+                parse_location_weather(item)
+                for item in locations_data
+            ]
+
+        except requests.RequestException:
+            if attempt == 2:
+                raise
+
+            time.sleep(2 ** (attempt + 1))
+
+
+def forecast(cells, days):
+    cells = sorted(set(cells))
+
+    if not cells:
+        return {}
+
+    if not 1 <= days <= 15:
+        raise ValueError(
+            "Visual Crossing supports up to 15 forecast days. "
+            "Choose an earlier departure."
+        )
+
+    today = datetime.now(timezone.utc).date()
+    end_date = today + timedelta(days=days - 1)
+
+    data = {}
+    missing = []
+
+    # Reuse recently saved forecasts.
+    for c in cells:
+        key = (
+            f"weather-vc-{c[0]}-{c[1]}-"
+            f"{today.isoformat()}-{days}"
+        )
+
+        saved = cache.get(key)
+
+        if saved is not None:
+            data[c] = saved
+        else:
+            missing.append(c)
+
+    # Fetch only locations not already cached.
+    for i in range(0, len(missing), WEATHER_BATCH_SIZE):
+        part = missing[i:i + WEATHER_BATCH_SIZE]
+
+        results = fetch_weather_batch(
+            part,
+            today,
+            end_date
+        )
+
+        for c, series in zip(part, results):
+            data[c] = series
+
+            key = (
+                f"weather-vc-{c[0]}-{c[1]}-"
+                f"{today.isoformat()}-{days}"
+            )
+
+            cache.set(
+                key,
+                series,
+                timeout=WEATHER_CACHE_SECONDS
+            )
 
     return data
 
 
 def weather_at(series, ts):
     # Wind: nearest hour.
-    # Rain and snow: preceding-hour total, rounded up.
+    # Rain and snow: following hour.
 
     wind = series.get(round(ts / 3600) * 3600)
     rain = series.get(math.ceil(ts / 3600) * 3600)
 
-    if not wind or not rain or None in (wind[0], *rain[1:]):
+    if (
+        not wind
+        or not rain
+        or None in (wind[0], *rain[1:])
+    ):
         raise ValueError(
             "Forecast unavailable for part of this trip. "
             "Choose an earlier departure."
