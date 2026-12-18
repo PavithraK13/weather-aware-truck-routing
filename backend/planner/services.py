@@ -28,6 +28,10 @@ WEATHER_BATCH_SIZE = 10
 WEATHER_CACHE_SECONDS = 3 * 60 * 60
 
 
+# --------------------------------------------------
+# GENERAL API REQUEST
+# --------------------------------------------------
+
 def get(url, **params):
     for attempt in range(3):
         try:
@@ -39,7 +43,23 @@ def get(url, **params):
             )
 
             response.raise_for_status()
-            return response.json()
+
+            try:
+                return response.json()
+
+            except requests.exceptions.JSONDecodeError as exc:
+                logger.error(
+                    "Non-JSON response from %s. "
+                    "Status: %s, Content-Type: %s, Body: %r",
+                    url,
+                    response.status_code,
+                    response.headers.get("Content-Type"),
+                    response.text[:1000]
+                )
+
+                raise ValueError(
+                    "Routing or geocoding service returned invalid data."
+                ) from exc
 
         except requests.RequestException:
             if attempt == 2:
@@ -47,6 +67,10 @@ def get(url, **params):
 
             time.sleep(2 ** (attempt + 1))
 
+
+# --------------------------------------------------
+# GEOCODING
+# --------------------------------------------------
 
 def geocode(q):
     hits = get(
@@ -62,16 +86,24 @@ def geocode(q):
     return float(hits[0]["lon"]), float(hits[0]["lat"])
 
 
-def osrm(points, alternatives):
-    path = ";".join(f"{x},{y}" for x, y in points)
+# --------------------------------------------------
+# OSRM ROUTING
+# --------------------------------------------------
 
-    return get(
+def osrm(points, alternatives):
+    path = ";".join(
+        f"{x},{y}" for x, y in points
+    )
+
+    result = get(
         OSRM + path,
         overview="full",
         geometries="geojson",
         annotations="duration,distance",
         alternatives="3" if alternatives else "false"
-    )["routes"]
+    )
+
+    return result["routes"]
 
 
 def similar(a, b):
@@ -125,14 +157,16 @@ def three_routes(a, b):
             except (
                 requests.RequestException,
                 IndexError,
-                KeyError
+                KeyError,
+                ValueError
             ):
                 continue
 
             if (
                 r["distance"] <= max_detour * baseline
                 and not any(
-                    similar(r, existing) for existing in routes
+                    similar(r, existing)
+                    for existing in routes
                 )
             ):
                 routes.append(r)
@@ -142,6 +176,10 @@ def three_routes(a, b):
 
     return routes
 
+
+# --------------------------------------------------
+# ROUTE CHECKPOINTS
+# --------------------------------------------------
 
 def checkpoints(route, every):
     coords = route["geometry"]["coordinates"]
@@ -188,17 +226,27 @@ def checkpoints(route, every):
             / ((miles[i] - miles[i - 1]) or 1)
         )
 
-        (x1, y1), (x2, y2) = coords[i - 1], coords[i]
+        (x1, y1), (x2, y2) = (
+            coords[i - 1],
+            coords[i]
+        )
 
         out.append({
             "mile": round(m, 1),
             "lat": y1 + (y2 - y1) * f,
             "lon": x1 + (x2 - x1) * f,
-            "h": hours[i - 1] + (hours[i] - hours[i - 1]) * f
+            "h": (
+                hours[i - 1]
+                + (hours[i] - hours[i - 1]) * f
+            )
         })
 
     return out, total, hours[-1]
 
+
+# --------------------------------------------------
+# WEATHER LOCATION CELL
+# --------------------------------------------------
 
 def cell(p):
     return (
@@ -206,6 +254,10 @@ def cell(p):
         round(p["lon"], 1)
     )
 
+
+# --------------------------------------------------
+# PARSE WEATHER RESPONSE
+# --------------------------------------------------
 
 def parse_location_weather(location):
     series = {}
@@ -227,7 +279,10 @@ def parse_location_weather(location):
             types = hour.get("preciptype") or []
 
             if isinstance(types, str):
-                types = [item.strip() for item in types.split(",")]
+                types = [
+                    item.strip()
+                    for item in types.split(",")
+                ]
 
             if types:
                 rain = (
@@ -255,6 +310,10 @@ def parse_location_weather(location):
 
     return series
 
+
+# --------------------------------------------------
+# FETCH WEATHER BATCH
+# --------------------------------------------------
 
 def fetch_weather_batch(part, start_date, end_date):
     api_key = os.getenv("VISUAL_CROSSING_API_KEY")
@@ -299,11 +358,34 @@ def fetch_weather_batch(part, start_date, end_date):
 
             response.raise_for_status()
 
-            result = response.json()
+            try:
+                result = response.json()
+
+            except requests.exceptions.JSONDecodeError as exc:
+                logger.error(
+                    "Visual Crossing returned non-JSON data. "
+                    "Status: %s, Content-Type: %s, Body: %r",
+                    response.status_code,
+                    response.headers.get("Content-Type"),
+                    response.text[:1000]
+                )
+
+                raise ValueError(
+                    "Visual Crossing returned an invalid response. "
+                    "Check Render logs."
+                ) from exc
+
+            if not isinstance(result, dict):
+                raise ValueError(
+                    "Visual Crossing returned an unexpected response format."
+                )
+
             locations_data = result.get("locations", [])
 
             if isinstance(locations_data, dict):
-                locations_data = list(locations_data.values())
+                locations_data = list(
+                    locations_data.values()
+                )
 
             if len(locations_data) != len(part):
                 raise ValueError(
@@ -321,6 +403,10 @@ def fetch_weather_batch(part, start_date, end_date):
 
             time.sleep(2 ** (attempt + 1))
 
+
+# --------------------------------------------------
+# WEATHER FORECAST WITH CACHE
+# --------------------------------------------------
 
 def forecast(cells, days):
     cells = sorted(set(cells))
@@ -354,7 +440,7 @@ def forecast(cells, days):
         else:
             missing.append(c)
 
-    # Fetch only locations not already cached.
+    # Fetch locations not already cached.
     for i in range(0, len(missing), WEATHER_BATCH_SIZE):
         part = missing[i:i + WEATHER_BATCH_SIZE]
 
@@ -381,12 +467,21 @@ def forecast(cells, days):
     return data
 
 
+# --------------------------------------------------
+# WEATHER AT TRUCK ARRIVAL TIME
+# --------------------------------------------------
+
 def weather_at(series, ts):
     # Wind: nearest hour.
     # Rain and snow: following hour.
 
-    wind = series.get(round(ts / 3600) * 3600)
-    rain = series.get(math.ceil(ts / 3600) * 3600)
+    wind = series.get(
+        round(ts / 3600) * 3600
+    )
+
+    rain = series.get(
+        math.ceil(ts / 3600) * 3600
+    )
 
     if (
         not wind
